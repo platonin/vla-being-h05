@@ -255,13 +255,22 @@ class FSDPCheckpoint:
             metadata_filename = f"{dataset_name}_metadata.json"
             src_metadata_path = os.path.join(exp_cfg_dir, metadata_filename)
             dst_metadata_path = os.path.join(save_path, metadata_filename)
+            import shutil
 
             if os.path.exists(src_metadata_path):
-                import shutil
                 shutil.copy2(src_metadata_path, dst_metadata_path)
                 logger.info(f"Copied metadata to checkpoint: {dst_metadata_path}")
             else:
                 logger.warning(f"Metadata file not found: {src_metadata_path}")
+
+            split_manifest_path = os.path.join(exp_cfg_dir, "episode_split.json")
+            if os.path.exists(split_manifest_path):
+                split_manifest_destination = os.path.join(save_path, "episode_split.json")
+                shutil.copy2(split_manifest_path, split_manifest_destination)
+                logger.info(
+                    f"Copied episode split manifest to checkpoint: "
+                    f"{split_manifest_destination}"
+                )
 
         dist.barrier()
 
@@ -452,7 +461,7 @@ class FSDPCheckpoint:
         if resume_from is None or not os.path.exists(resume_from):
             return optimizer, scheduler, 0
             
-        if fsdp_config.sharding_strategy == "FULL_SHARD":
+        if fsdp_config.sharding_strategy in ["FULL_SHARD", "SHARD_GRAD_OP"]:
             shard_index = dist.get_rank()
             total_shards = dist.get_world_size()
         elif fsdp_config.sharding_strategy == "HYBRID_SHARD":
@@ -476,8 +485,8 @@ class FSDPCheckpoint:
         del scheduler_state_dict
 
         # Get training step
-        train_steps = int(os.path.basename(os.path.normpath(resume_from))) + 1    
+        # Checkpoints are written immediately after this optimizer update, so
+        # the directory name is already the number of completed updates.
+        train_steps = int(os.path.basename(os.path.normpath(resume_from)))
 
         return optimizer, scheduler, train_steps
-
-

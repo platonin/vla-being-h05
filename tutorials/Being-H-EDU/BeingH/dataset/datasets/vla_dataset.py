@@ -24,6 +24,7 @@ from BeingH.utils.schema import (
 )
 from ..preprocess import build_vit_transform_base
 from ..parquet_utils import calculate_dataset_statistics
+from ..episode_split import split_episode_indices
 from configs.data_config import DATA_CONFIG_MAP, BaseDataConfig
 
 LE_ROBOT_MODALITY_FILENAME = "meta/modality.json"
@@ -170,6 +171,9 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
         stats_level: str = 'auto',  # 'auto', 'task', or 'embodiment' for hierarchical stats
         local_rank=0, world_size=1, num_workers=8,
         seed=42,
+        episode_split: str = "all",
+        validation_fraction: float = 0.0,
+        validation_seed: int = 42,
         **kwargs
     ):
 
@@ -180,6 +184,20 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
         self.num_workers = num_workers
 
         self.initial_seed = seed
+        if episode_split not in {"all", "train", "validation"}:
+            raise ValueError(
+                f"episode_split must be 'all', 'train', or 'validation'; got {episode_split!r}"
+            )
+        if not 0.0 <= validation_fraction < 1.0:
+            raise ValueError(
+                f"validation_fraction must be in [0, 1), got {validation_fraction}"
+            )
+        if episode_split == "validation" and validation_fraction == 0.0:
+            raise ValueError("episode_split='validation' requires validation_fraction > 0")
+        self.episode_split = episode_split
+        self.validation_fraction = validation_fraction
+        self.validation_seed = validation_seed
+        self.episode_split_manifest = {}
         self.chunk_size = 1000
         self.history_num = history_num
         self.num_used_episodes_per_task = num_used_episodes_per_task or [-1] * len(dataset_path_list)
@@ -229,7 +247,7 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
             """
             if not os.path.exists(dataset_path):
                 raise FileNotFoundError(f"Dataset path {dataset_path} does not exist")
-            sub_dataset_name = dataset_path.split("/")[-1]
+            sub_dataset_name = Path(dataset_path).name
             self.dataset_name_to_path[sub_dataset_name] = dataset_path
             embodiment_tag = EmbodimentTag(embodiment_tags[i])
             self.data_config_names = data_config_names
@@ -250,6 +268,19 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
 
         self.frame_steping = not all(i==1 for i in frame_step_size)
         self.stats_level = stats_level  # Store for hierarchical metadata
+
+        if self.validation_fraction > 0:
+            uses_normalization = any(
+                bool(config.state_normalization_modes)
+                or bool(config.action_normalization_modes)
+                for config in self.data_configs.values()
+            )
+            if uses_normalization:
+                self.logger.warning(
+                    "Validation is episode-disjoint, but normalization statistics are loaded "
+                    "from meta/stats.json for the full source dataset. For strict benchmark "
+                    "evaluation, provide train-only statistics via override_stats_path."
+                )
 
         self.logger.info(f"Preparing baseline statistics for dataset group '{dataset_name}' (stats_level={stats_level})...")
         structured_statistics = self._prepare_statistics(dataset_path_list, stats_level=stats_level)
@@ -313,10 +344,16 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
             self.transforms[dataset_name] = transform_pipeline
         
         self.logger.info(f"Filtering episodes for sampling...")
-        selected_parquet_paths_map = self._filter_dataset_episodes(dataset_path_list)
+        self.selected_parquet_paths_map = self._filter_dataset_episodes(dataset_path_list)
         
         self.logger.info(f"Preparing sample index from filtered data...")
-        self.all_steps = self._prepare_sample_index(selected_parquet_paths_map)
+        self.all_steps = self._prepare_sample_index(self.selected_parquet_paths_map)
+        self.all_steps_len = len(self.all_steps)
+        if self.all_steps_len == 0:
+            raise ValueError(
+                f"Episode split {self.episode_split!r} produced no samples for "
+                f"dataset group {self.dataset_name!r}"
+            )
         
         self.task_info = self._load_task_info(dataset_path_list)
         self.episode_info = self._load_episode_info(dataset_path_list)
@@ -465,7 +502,7 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
                     self.logger.info(f"Warning: 'total_frames' not found or is zero in {info_path}. Using default weight 1.")
             weights.append(weight)
 
-            sub_dataset_name_for_config = dataset_path.split("/")[-1]
+            sub_dataset_name_for_config = Path(dataset_path).name
             configs_in_order.append(self.data_configs[sub_dataset_name_for_config])
 
             if not all_raw_stats: return {}
@@ -637,27 +674,68 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
                 continue
 
             with open(episodes_path, "r") as f:
-                all_episodes = [json.loads(line) for line in f]
+                all_episodes = sorted(
+                    (json.loads(line) for line in f),
+                    key=lambda episode: int(episode["episode_index"]),
+                )
             with open(info_path, "r") as f:
                 info_meta = json.load(f)
                 data_path_pattern = info_meta["data_path"]
                 chunk_size = info_meta["chunks_size"]
+
+            namespace = f"{self.dataset_name}/{sub_dataset_name}"
+            train_episode_indices, validation_episode_indices = split_episode_indices(
+                (episode["episode_index"] for episode in all_episodes),
+                validation_fraction=self.validation_fraction,
+                seed=self.validation_seed,
+                namespace=namespace,
+            )
+            if self.episode_split == "train":
+                eligible_indices = set(train_episode_indices)
+            elif self.episode_split == "validation":
+                eligible_indices = set(validation_episode_indices)
+            else:
+                eligible_indices = {int(episode["episode_index"]) for episode in all_episodes}
+            eligible_episodes = [
+                episode
+                for episode in all_episodes
+                if int(episode["episode_index"]) in eligible_indices
+            ]
+
+            self.episode_split_manifest[sub_dataset_name] = {
+                "dataset_path": str(_dataset_path.resolve()),
+                "namespace": namespace,
+                "validation_fraction": self.validation_fraction,
+                "validation_seed": self.validation_seed,
+                "all_episode_indices": [int(ep["episode_index"]) for ep in all_episodes],
+                "train_episode_indices": train_episode_indices,
+                "validation_episode_indices": validation_episode_indices,
+                "selected_split": self.episode_split,
+                "selected_episode_indices": [],
+                "selected_frames": 0,
+            }
+            self.logger.info(
+                f"Episode split for {namespace}: total={len(all_episodes)}, "
+                f"train={len(train_episode_indices)}, "
+                f"validation={len(validation_episode_indices)}, "
+                f"using={self.episode_split} ({len(eligible_episodes)} episodes before limits)."
+            )
 
             # Execute filtering logic
             filtered_episodes = []
             if num_episodes_to_use > 0:
 
                 # Ensure there are enough episodes available for sampling
-                if len(all_episodes) > num_episodes_to_use:
+                if len(eligible_episodes) > num_episodes_to_use:
                     self.logger.info(f"Randomly sampling {num_episodes_to_use/1000:.1f}K episodes for {dataset_path}.")
                     # Use a fixed seed to ensure the same subset is selected each run, ensuring reproducibility
                     # You can set self.initial_seed in __init__
                     rng = random.Random(self.initial_seed)
-                    filtered_episodes = rng.sample(all_episodes, num_episodes_to_use)
+                    filtered_episodes = rng.sample(eligible_episodes, num_episodes_to_use)
                 else:
                     # If requested amount is greater than or equal to total, use all
                     self.logger.info(f"Using all {num_episodes_to_use/1000:.1f}K episodes for {dataset_path}.")
-                    filtered_episodes = all_episodes
+                    filtered_episodes = eligible_episodes
                 # ----------------------------------------------------
 
             elif num_per_task > 0:
@@ -666,23 +744,25 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
                 self.logger.info(f"Filtering top {num_per_task/1000:.1f}K episodes per task for {dataset_path}.")
 
                 rng = random.Random(self.initial_seed)
-                rng.shuffle(all_episodes)
+                rng.shuffle(eligible_episodes)
 
                 task_counts = defaultdict(int)
-                for episode in all_episodes:
+                for episode in eligible_episodes:
                     task_key = tuple(episode.get("tasks", []))
                     if task_counts[task_key] < num_per_task:
                         filtered_episodes.append(episode)
                         task_counts[task_key] += 1
             else: # -1 means use all
-                filtered_episodes = all_episodes
+                filtered_episodes = eligible_episodes
 
             # Build (parquet path, length) tuples based on filtered episodes
             for ep in filtered_episodes:
                 ep_idx = ep["episode_index"]
                 ep_len = ep.get("length", 0) 
                 if ep_len == 0:
-                    continue
+                    raise ValueError(
+                        f"Episode {ep_idx} in {dataset_path} has invalid length={ep_len}"
+                    )
                     
                 chunk_idx = ep_idx // chunk_size
                 parquet_path = _dataset_path / data_path_pattern.format(
@@ -690,6 +770,20 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
                 )
                 if parquet_path.exists():
                     selected_paths_map[sub_dataset_name].append((parquet_path, ep_len))
+                    manifest = self.episode_split_manifest[sub_dataset_name]
+                    manifest["selected_episode_indices"].append(int(ep_idx))
+                    manifest["selected_frames"] += int(ep_len)
+                else:
+                    raise FileNotFoundError(
+                        f"Parquet file declared by episode metadata is missing: {parquet_path}"
+                    )
+
+            manifest = self.episode_split_manifest[sub_dataset_name]
+            manifest["selected_episode_indices"].sort()
+            self.logger.info(
+                f"Selected {len(manifest['selected_episode_indices'])} episodes / "
+                f"{manifest['selected_frames']} frames for {namespace} ({self.episode_split})."
+            )
         
         return selected_paths_map
 
@@ -1226,4 +1320,3 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
                 packet['num_tokens'] += 1
                 #breakpoint()
                 yield packet
-

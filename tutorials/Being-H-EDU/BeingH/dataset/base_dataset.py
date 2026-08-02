@@ -43,6 +43,15 @@ class RobotDatasetConfig:
     state_dropout_prob: float = 0
     override_stats_path: Optional[str] = None
 
+    episode_split: str = "all"
+    """Episode subset to expose: all, train, or validation"""
+
+    validation_fraction: float = 0.0
+    """Fraction of whole episodes reserved for validation"""
+
+    validation_seed: int = 42
+    """Seed used for the deterministic episode split"""
+
 
 class PackedDataset(torch.utils.data.IterableDataset):
     """
@@ -104,6 +113,10 @@ class PackedDataset(torch.utils.data.IterableDataset):
         
         (self.grouped_datasets, self.is_mandatory,
          self.grouped_weights) = self.build_datasets(grouped_dataset_meta)
+        self.dataset_iters = [iter(dataset) for dataset in self.grouped_datasets]
+
+    def reset_iterators(self):
+        """Restart all underlying streams from their deterministic first epoch."""
         self.dataset_iters = [iter(dataset) for dataset in self.grouped_datasets]
 
     def build_datasets(self, datasets_metainfo):

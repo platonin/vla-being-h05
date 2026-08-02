@@ -29,6 +29,12 @@ OUTPUT_ROOT="${OUTPUT_ROOT:-${PROJECT_ROOT}/outputs}"
 LOG_DIR="${LOG_DIR:-${PROJECT_ROOT}/logs/tensorboard}"
 RUN_NAME="${RUN_NAME:-}"
 SAVE_LAST="${SAVE_LAST:-True}"
+VALIDATION_FRACTION="${VALIDATION_FRACTION:-0.1}"
+VALIDATION_SEED="${VALIDATION_SEED:-42}"
+VALIDATION_INTERVAL="${VALIDATION_INTERVAL:-250}"
+VALIDATION_BATCHES="${VALIDATION_BATCHES:-20}"
+VALIDATION_AT_START="${VALIDATION_AT_START:-True}"
+SAVE_BEST_VALIDATION="${SAVE_BEST_VALIDATION:-True}"
 EXTRA_TRAIN_ARGS=()
 
 usage() {
@@ -41,6 +47,13 @@ Usage: bash train_franka_beingh.sh [options] [-- extra train.py args]
   --save-steps N           Checkpoint interval (default: 250)
   --save-start N           Start periodic saving after this step
   --save-last BOOL         Save the final checkpoint: True/False
+  --validation-fraction F  Held-out episode fraction; 0 disables validation (default: 0.1)
+  --validation-seed N      Deterministic episode split seed (default: 42)
+  --validation-interval N  Validate every N optimizer steps (default: 250)
+  --validation-batches N   Packed validation batches per GPU (default: 20)
+  --validation-at-start B  Evaluate the pretrained baseline: True/False
+  --save-best-validation B Save each newly best offline checkpoint: True/False
+  --disable-validation     Train on all episodes without an offline validation split
   --workers N              DataLoader workers (default: 2)
   --prefetch-factor N      Prefetched batches per worker (default: 2)
   --action-chunk-length N  Predicted action horizon (default: 16)
@@ -80,6 +93,13 @@ while [[ $# -gt 0 ]]; do
     --save-steps) need_value "$@"; SAVE_STEPS="$2"; shift 2 ;;
     --save-start|--save-steps-start) need_value "$@"; SAVE_STEPS_START="$2"; shift 2 ;;
     --save-last) need_value "$@"; SAVE_LAST="$2"; shift 2 ;;
+    --validation-fraction) need_value "$@"; VALIDATION_FRACTION="$2"; shift 2 ;;
+    --validation-seed) need_value "$@"; VALIDATION_SEED="$2"; shift 2 ;;
+    --validation-interval) need_value "$@"; VALIDATION_INTERVAL="$2"; shift 2 ;;
+    --validation-batches) need_value "$@"; VALIDATION_BATCHES="$2"; shift 2 ;;
+    --validation-at-start) need_value "$@"; VALIDATION_AT_START="$2"; shift 2 ;;
+    --save-best-validation) need_value "$@"; SAVE_BEST_VALIDATION="$2"; shift 2 ;;
+    --disable-validation) VALIDATION_FRACTION="0"; shift ;;
     --weight-decay) need_value "$@"; WEIGHT_DECAY="$2"; shift 2 ;;
     --warmup-ratio) need_value "$@"; WARMUP_RATIO="$2"; shift 2 ;;
     --workers|--num-workers) need_value "$@"; NUM_WORKERS="$2"; shift 2 ;;
@@ -113,6 +133,7 @@ echo "Starting Being-H0.5 Franka training"
 echo "Output: ${OUTPUT_DIR}"
 echo "GPUs: ${NUM_GPUS} | steps: ${MAX_STEPS} | lr: ${LEARNING_RATE}"
 echo "Dataset config: ${DATASET_CONFIG_FILE}"
+echo "Validation: fraction=${VALIDATION_FRACTION} | seed=${VALIDATION_SEED} | every=${VALIDATION_INTERVAL} steps | batches/GPU=${VALIDATION_BATCHES}"
 echo "Cartesian action conversion: absolute dataset targets -> relative chunks"
 echo "================================================================"
 
@@ -144,6 +165,12 @@ python -m torch.distributed.run \
   --force_image_size 224 \
   --down_sample_ratio 0.5 \
   --dataset_config_file "${DATASET_CONFIG_FILE}" \
+  --validation_fraction "${VALIDATION_FRACTION}" \
+  --validation_seed "${VALIDATION_SEED}" \
+  --validation_interval "${VALIDATION_INTERVAL}" \
+  --validation_batches "${VALIDATION_BATCHES}" \
+  --validation_at_start "${VALIDATION_AT_START}" \
+  --save_best_validation "${SAVE_BEST_VALIDATION}" \
   --save_merged_metadata True \
   --conv_style being_h0 \
   --vision_select_layer -1 \

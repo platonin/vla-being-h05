@@ -9,14 +9,16 @@ import gc
 import json
 import logging
 import os
-import pickle as pkl
+import random
 import warnings
+from copy import deepcopy
 from pathlib import Path
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from time import time
 from typing import Optional
  
+import numpy as np
 import pytz
 import torch
 import torch.distributed as dist
@@ -255,6 +257,18 @@ class DataTrainingArguments:
         default=None,
         metadata={"help": "Path to a pre-computed, structured statistics JSON file to override automatic calculation."}
     )
+
+    # Episode-level validation
+    validation_fraction: float = field(
+        default=0.0,
+        metadata={
+            "help": "Fraction of whole episodes reserved for validation. Zero disables validation."
+        },
+    )
+    validation_seed: int = field(
+        default=42,
+        metadata={"help": "Seed for the deterministic episode-level train/validation split."},
+    )
     
 
 @dataclass
@@ -384,6 +398,25 @@ class TrainingArguments(TrainingArguments):
     save_steps_start: int = field(
         default=25000,
         metadata={"help": "Start saving checkpoints only after this step (exclusive)."}
+    )
+
+    validation_interval: int = field(
+        default=250,
+        metadata={"help": "Run offline validation every N optimizer steps."},
+    )
+    validation_batches: int = field(
+        default=20,
+        metadata={"help": "Number of packed validation batches evaluated per rank."},
+    )
+    validation_at_start: bool = field(
+        default=True,
+        metadata={"help": "Measure a reproducible validation baseline before optimization."},
+    )
+    save_best_validation: bool = field(
+        default=True,
+        metadata={
+            "help": "Save a checkpoint whenever the lowest offline validation loss improves."
+        },
     )
 
     logging_dir: str = field(
@@ -824,6 +857,264 @@ def save_dataset_metadata(train_dataset, training_args, dataset_meta, logger):
         logger.info(f"Successfully saved dataset metadata to {metadata_filepath}")
 
 
+def save_episode_split_manifest(
+    train_dataset, validation_dataset, data_args, training_args, logger
+):
+    """Validate and persist the exact episode-level split used by the run."""
+
+    train_manifests = {}
+    for grouped_dataset in train_dataset.grouped_datasets:
+        for sub_dataset_name, manifest in grouped_dataset.episode_split_manifest.items():
+            train_manifests[manifest["namespace"]] = manifest
+
+    validation_manifests = {}
+    if validation_dataset is not None:
+        for grouped_dataset in validation_dataset.grouped_datasets:
+            for sub_dataset_name, manifest in grouped_dataset.episode_split_manifest.items():
+                validation_manifests[manifest["namespace"]] = manifest
+
+    output_manifest = {
+        "format_version": 1,
+        "validation_enabled": validation_dataset is not None,
+        "validation_fraction": data_args.validation_fraction,
+        "validation_seed": data_args.validation_seed,
+        "datasets": {},
+    }
+
+    for namespace, train_manifest in train_manifests.items():
+        validation_manifest = validation_manifests.get(namespace)
+        if validation_dataset is not None and validation_manifest is None:
+            raise RuntimeError(f"Missing validation split manifest for {namespace}")
+        if validation_manifest is not None:
+            for key in (
+                "all_episode_indices",
+                "train_episode_indices",
+                "validation_episode_indices",
+                "validation_fraction",
+                "validation_seed",
+            ):
+                if train_manifest[key] != validation_manifest[key]:
+                    raise RuntimeError(
+                        f"Train/validation manifest mismatch for {namespace}: {key}"
+                    )
+
+        selected_train = set(train_manifest["selected_episode_indices"])
+        selected_validation = (
+            set(validation_manifest["selected_episode_indices"])
+            if validation_manifest is not None
+            else set()
+        )
+        overlap = sorted(selected_train.intersection(selected_validation))
+        if overlap:
+            raise RuntimeError(
+                f"Episode leakage between train and validation for {namespace}: {overlap}"
+            )
+
+        output_manifest["datasets"][namespace] = {
+            "dataset_path": train_manifest["dataset_path"],
+            "all_episode_indices": train_manifest["all_episode_indices"],
+            "train_episode_indices": sorted(selected_train),
+            "validation_episode_indices": sorted(selected_validation),
+            "train_frames": train_manifest["selected_frames"],
+            "validation_frames": (
+                validation_manifest["selected_frames"]
+                if validation_manifest is not None
+                else 0
+            ),
+        }
+        logger.info(
+            f"Verified episode split for {namespace}: "
+            f"train={len(selected_train)} episodes, "
+            f"validation={len(selected_validation)} episodes, overlap=0."
+        )
+
+    if dist.get_rank() == 0:
+        exp_cfg_dir = Path(training_args.output_dir) / "experiment_cfg"
+        exp_cfg_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path = exp_cfg_dir / "episode_split.json"
+        temporary_path = manifest_path.with_suffix(".json.tmp")
+        with open(temporary_path, "w", encoding="utf-8") as file:
+            json.dump(output_manifest, file, indent=2, ensure_ascii=False)
+        os.replace(temporary_path, manifest_path)
+        logger.info(f"Saved episode split manifest to {manifest_path}")
+
+
+def _capture_rng_state():
+    return {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch_cpu": torch.get_rng_state(),
+        "torch_cuda": torch.cuda.get_rng_state_all(),
+    }
+
+
+def _restore_rng_state(state):
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch_cpu"])
+    torch.cuda.set_rng_state_all(state["torch_cuda"])
+
+
+def run_validation(
+    fsdp_model,
+    validation_dataset,
+    validation_loader,
+    validation_batches,
+    validation_seed,
+    optimizer_step,
+    device,
+    output_dir,
+    logger,
+    tb_writer,
+):
+    """Evaluate a fixed, reproducible prefix of the held-out episode stream."""
+
+    if validation_batches <= 0:
+        raise ValueError("validation_batches must be positive when validation is enabled")
+
+    dist.barrier()
+    torch.cuda.synchronize(device)
+    started_at = time()
+    rng_state = _capture_rng_state()
+    was_training = fsdp_model.training
+
+    # [action numerator, action denominator, CE numerator, CE denominator, batches]
+    totals = torch.zeros(5, dtype=torch.float64, device=device)
+    try:
+        rank_seed = validation_seed + dist.get_rank()
+        random.seed(rank_seed)
+        np.random.seed(rank_seed % (2**32 - 1))
+        torch.manual_seed(rank_seed)
+        torch.cuda.manual_seed_all(rank_seed)
+
+        validation_dataset.reset_iterators()
+        validation_iterator = iter(validation_loader)
+        fsdp_model.eval()
+
+        with torch.no_grad():
+            for _ in range(validation_batches):
+                batch = next(validation_iterator).cuda(device).to_dict()
+                with torch.amp.autocast("cuda", enabled=True, dtype=torch.bfloat16):
+                    loss_dict = fsdp_model(**batch)
+
+                action_weight = (
+                    batch["padded_action_mask"].sum(dtype=torch.float64)
+                    if batch.get("padded_action_mask") is not None
+                    else torch.tensor(
+                        float(batch.get("num_gen_samples", 0)),
+                        dtype=torch.float64,
+                        device=device,
+                    )
+                )
+                ce_weight = (
+                    torch.tensor(
+                        float(batch["packed_label_ids"].numel()),
+                        dtype=torch.float64,
+                        device=device,
+                    )
+                    if batch.get("packed_label_ids") is not None
+                    else torch.zeros((), dtype=torch.float64, device=device)
+                )
+
+                totals[0] += loss_dict["action_loss"].detach().to(torch.float64) * action_weight
+                totals[1] += action_weight
+                totals[2] += loss_dict["und_loss"].detach().to(torch.float64) * ce_weight
+                totals[3] += ce_weight
+                totals[4] += 1
+
+        dist.all_reduce(totals, op=dist.ReduceOp.SUM)
+        if not torch.isfinite(totals).all():
+            raise FloatingPointError(
+                f"Non-finite validation aggregate at optimizer step {optimizer_step}"
+            )
+        if totals[1].item() <= 0:
+            raise RuntimeError("Validation produced no valid action values")
+
+        action_loss = (totals[0] / totals[1]).item()
+        und_loss = (totals[2] / totals[3]).item() if totals[3].item() > 0 else 0.0
+        total_loss = action_loss + und_loss
+    finally:
+        if was_training:
+            fsdp_model.train()
+        _restore_rng_state(rng_state)
+
+    torch.cuda.synchronize(device)
+    duration = torch.tensor(time() - started_at, dtype=torch.float64, device=device)
+    dist.all_reduce(duration, op=dist.ReduceOp.MAX)
+    metrics = {
+        "loss": total_loss,
+        "action_loss": action_loss,
+        "und_loss": und_loss,
+        "duration_seconds": duration.item(),
+        "batches_per_rank": validation_batches,
+        "valid_action_values": int(totals[1].item()),
+    }
+
+    if dist.get_rank() == 0:
+        logger.info(
+            f"validation | step: {optimizer_step:07d} | "
+            f"loss: {total_loss:.6f} | act_loss: {action_loss:.6f} | "
+            f"und_loss: {und_loss:.6f} | batches/rank: {validation_batches} | "
+            f"time: {timedelta(seconds=int(duration.item()))}"
+        )
+        history_record = {"optimizer_step": optimizer_step, **metrics}
+        history_path = Path(output_dir) / "validation_history.jsonl"
+        with open(history_path, "a", encoding="utf-8") as file:
+            file.write(json.dumps(history_record, ensure_ascii=False) + "\n")
+        if tb_writer is not None:
+            tb_writer.add_scalar("validation/loss", total_loss, optimizer_step)
+            tb_writer.add_scalar("validation/action_loss", action_loss, optimizer_step)
+            tb_writer.add_scalar("validation/und_loss", und_loss, optimizer_step)
+            tb_writer.add_scalar(
+                "validation/duration_seconds", duration.item(), optimizer_step
+            )
+            tb_writer.flush()
+
+    dist.barrier()
+    return metrics
+
+
+def write_best_validation_record(output_dir, optimizer_step, metrics):
+    """Atomically record which self-contained checkpoint is best offline."""
+
+    if dist.get_rank() != 0:
+        return
+    output_path = Path(output_dir)
+    checkpoint_path = output_path / f"{optimizer_step:07d}"
+    record = {
+        "selection_metric": "validation/loss",
+        "note": "Offline held-out flow-matching loss; confirm policy quality with robot rollouts.",
+        "optimizer_step": optimizer_step,
+        "validation_loss": metrics["loss"],
+        "validation_action_loss": metrics["action_loss"],
+        "validation_und_loss": metrics["und_loss"],
+        "checkpoint": str(checkpoint_path.resolve()),
+    }
+    record_path = output_path / "best_validation.json"
+    temporary_path = record_path.with_suffix(".json.tmp")
+    with open(temporary_path, "w", encoding="utf-8") as file:
+        json.dump(record, file, indent=2, ensure_ascii=False)
+    os.replace(temporary_path, record_path)
+
+
+def load_best_validation_loss(output_dir, logger):
+    """Restore best-metric tracking when auto-resuming in the same run directory."""
+
+    payload = [float("inf")]
+    if dist.get_rank() == 0:
+        record_path = Path(output_dir) / "best_validation.json"
+        if record_path.is_file():
+            with open(record_path, "r", encoding="utf-8") as file:
+                record = json.load(file)
+            payload[0] = float(record["validation_loss"])
+            logger.info(
+                f"Restored best offline validation loss {payload[0]:.6f} "
+                f"from {record_path}."
+            )
+    dist.broadcast_object_list(payload, src=0)
+    return payload[0]
+
+
 # ==============================================================================
 # Main Training Loop
 # ==============================================================================
@@ -834,6 +1125,24 @@ def main():
 
     parser = HfArgumentParser((ModelArguments, DataTrainingArguments, TrainingArguments))
     model_args, data_args, training_args = parser.parse_args_into_dataclasses()
+
+    if not 0.0 <= data_args.validation_fraction < 1.0:
+        raise ValueError(
+            f"validation_fraction must be in [0, 1), got {data_args.validation_fraction}"
+        )
+    validation_enabled = data_args.validation_fraction > 0.0
+    if validation_enabled and training_args.validation_interval <= 0:
+        raise ValueError("validation_interval must be positive when validation is enabled")
+    if validation_enabled and training_args.validation_batches <= 0:
+        raise ValueError("validation_batches must be positive when validation is enabled")
+    if training_args.gradient_accumulation_steps <= 0:
+        raise ValueError("gradient_accumulation_steps must be positive")
+    if training_args.logging_steps < 1 or not float(training_args.logging_steps).is_integer():
+        raise ValueError("This custom loop requires logging_steps to be a positive integer")
+    if training_args.save_steps < 1 or not float(training_args.save_steps).is_integer():
+        raise ValueError("This custom loop requires save_steps to be a positive integer")
+    logging_interval = int(training_args.logging_steps)
+    save_interval = int(training_args.save_steps)
 
     world_size = dist.get_world_size()
     logger = setup_logging(training_args.output_dir, dist.get_rank())
@@ -971,14 +1280,17 @@ def main():
         prompt_template=data_args.prompt_template,
         vit_dropout_prob=data_args.vit_dropout_prob,
         state_dropout_prob = data_args.state_dropout_prob,
-        override_stats_path = data_args.override_stats_path
+        override_stats_path = data_args.override_stats_path,
+        episode_split="train" if validation_enabled else "all",
+        validation_fraction=data_args.validation_fraction,
+        validation_seed=data_args.validation_seed,
     )
     
     # Create training dataset
     train_dataset = PackedDataset(
         tokenizer=tokenizer,
         template_name=data_args.conv_style,
-        grouped_dataset_meta=dataset_meta,
+        grouped_dataset_meta=deepcopy(dataset_meta),
         robot_config=robot_dataset_config,
         special_tokens=new_token_ids,
         force_image_size=data_args.force_image_size,
@@ -997,6 +1309,34 @@ def main():
         logger=logger,
     )
 
+    validation_dataset = None
+    if validation_enabled:
+        validation_robot_config = deepcopy(robot_dataset_config)
+        validation_robot_config.episode_split = "validation"
+        validation_robot_config.vit_dropout_prob = 0.0
+        validation_robot_config.state_dropout_prob = 0.0
+        validation_dataset = PackedDataset(
+            tokenizer=tokenizer,
+            template_name=data_args.conv_style,
+            grouped_dataset_meta=deepcopy(dataset_meta),
+            robot_config=validation_robot_config,
+            special_tokens=new_token_ids,
+            force_image_size=data_args.force_image_size,
+            img_patch_size=config.vit_config.patch_size,
+            img_downsample_ratio=data_args.down_sample_ratio,
+            expected_num_tokens=training_args.expected_num_tokens,
+            max_num_tokens_per_sample=training_args.max_num_tokens_per_sample,
+            max_num_tokens=training_args.max_num_tokens,
+            max_buffer_size=training_args.max_buffer_size,
+            prefer_buffer_before=training_args.prefer_buffer_before,
+            attn_mode=model_args.attn_mode,
+            local_rank=dist.get_rank(),
+            world_size=world_size,
+            num_workers=0,
+            is_train=False,
+            logger=logger,
+        )
+
     apply_model_freezing(model, training_args, mllm_layer_names, num_old_tokens, logger)
 
     """Log model parameter statistics."""
@@ -1009,6 +1349,13 @@ def main():
 
     # Save dataset metadata
     save_dataset_metadata(train_dataset, training_args, dataset_meta, logger)
+    save_episode_split_manifest(
+        train_dataset,
+        validation_dataset,
+        data_args,
+        training_args,
+        logger,
+    )
 
     # Create data loader
     train_loader = DataLoader(
@@ -1022,6 +1369,17 @@ def main():
         persistent_workers=True if training_args.num_workers>0 else False,
         multiprocessing_context='fork' if training_args.num_workers > 0 else None,  
     )
+
+    validation_loader = None
+    if validation_dataset is not None:
+        validation_loader = DataLoader(
+            validation_dataset,
+            batch_size=1,
+            num_workers=0,
+            pin_memory=True,
+            collate_fn=collate_wrapper(),
+            drop_last=True,
+        )
 
     # Setup FSDP
     fsdp_config = FSDPConfig(
@@ -1077,141 +1435,340 @@ def main():
 
     fsdp_model.train()
 
-    logger.info(f"Starting training from step {train_step} to {training_args.max_steps}")
-    loop_start_time = time() 
+    optimizer_step = int(train_step)
+    starting_optimizer_step = optimizer_step
+    if optimizer_step > training_args.max_steps:
+        raise ValueError(
+            f"Checkpoint step {optimizer_step} exceeds max_steps={training_args.max_steps}"
+        )
+
+    logger.info(
+        f"Starting training from optimizer step {optimizer_step} "
+        f"to {training_args.max_steps} (exactly "
+        f"{training_args.max_steps - optimizer_step} updates remaining)."
+    )
+    if validation_enabled:
+        logger.info(
+            f"Offline validation enabled: fraction={data_args.validation_fraction}, "
+            f"seed={data_args.validation_seed}, interval={training_args.validation_interval}, "
+            f"batches/rank={training_args.validation_batches}."
+        )
+
+    # Rank-specific training randomness; validation temporarily replaces and restores it.
+    set_seed(training_args.seed + dist.get_rank())
     optimizer.zero_grad()
-    
-    #set_seed(training_args.seed)
-    if not os.path.exists("configs/rng_state.pkl"):
-        rng_state = {'torch_cpu': torch.get_rng_state(),'torch_cuda': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
-        with open("configs/rng_state.pkl", 'wb') as f:
-            pkl.dump(rng_state, f)
-    else:
-        rng_state = pkl.load(open("configs/rng_state.pkl", "rb"))
-        torch.set_rng_state(rng_state['torch_cpu'])
-        torch.cuda.set_rng_state_all(rng_state['torch_cuda'])
+    torch.cuda.reset_peak_memory_stats(device)
 
-    accum_action_loss, accum_ce_loss = 0, 0
-    total_norm = torch.tensor(0.0, device=device)
+    interval_action_numerator = 0.0
+    interval_action_denominator = 0.0
+    interval_und_numerator = 0.0
+    interval_und_denominator = 0.0
+    interval_microbatches = 0
+    interval_gen_samples = 0
+    interval_und_samples = 0
+    microbatches_in_update = 0
+    total_norm = torch.zeros((), device=device)
+    last_validation_step = None
+    best_validation_loss = (
+        load_best_validation_loss(training_args.output_dir, logger)
+        if validation_enabled
+        else float("inf")
+    )
 
-    for micro_step, data in enumerate(train_loader, start=0):
-        curr_step = micro_step // training_args.gradient_accumulation_steps
+    if validation_enabled and training_args.validation_at_start:
+        baseline_metrics = run_validation(
+            fsdp_model=fsdp_model,
+            validation_dataset=validation_dataset,
+            validation_loader=validation_loader,
+            validation_batches=training_args.validation_batches,
+            validation_seed=data_args.validation_seed,
+            optimizer_step=optimizer_step,
+            device=device,
+            output_dir=training_args.output_dir,
+            logger=logger,
+            tb_writer=tb_writer,
+        )
+        last_validation_step = optimizer_step
+        if dist.get_rank() == 0:
+            logger.info(
+                f"Validation baseline at step {optimizer_step}: "
+                f"{baseline_metrics['loss']:.6f}. It is not marked as a trained checkpoint."
+            )
 
-        # Move data to device
+    # Exclude one-time model/data initialization and optional baseline validation
+    # from ETA. Periodic validation and checkpoint pauses remain included.
+    loop_start_time = time()
+
+    dataset_name = list(dataset_meta.keys())[0] if dataset_meta else None
+
+    def save_training_checkpoint(step):
+        FSDPCheckpoint.fsdp_save_ckpt(
+            ckpt_dir=training_args.output_dir,
+            train_steps=step,
+            model=fsdp_model,
+            tokenizer=tokenizer,
+            optimizer=None if training_args.save_model_only else optimizer,
+            scheduler=None if training_args.save_model_only else scheduler,
+            fsdp_config=fsdp_config,
+            logger=logger,
+            dataset_name=dataset_name,
+        )
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize(device)
+
+    for data in train_loader:
+        if optimizer_step >= training_args.max_steps:
+            break
+
         data = data.cuda(device).to_dict()
 
-        # Forward pass
         with torch.amp.autocast("cuda", enabled=True, dtype=torch.bfloat16):
             loss_dict = fsdp_model(**data)
-            action_loss = loss_dict['action_loss']
-            und_loss = loss_dict['und_loss']
+            action_loss = loss_dict["action_loss"]
+            und_loss = loss_dict["und_loss"]
+            unscaled_loss = action_loss + und_loss
 
-        # Backward pass
-        loss = action_loss + und_loss
-        loss = loss / training_args.gradient_accumulation_steps
-        loss.backward()
-        
-        accum_action_loss += action_loss / training_args.gradient_accumulation_steps
-        accum_ce_loss += und_loss / training_args.gradient_accumulation_steps
-        
-        # Optimizer step
-        if (micro_step + 1) % training_args.gradient_accumulation_steps == 0:
-            total_norm = fsdp_model.clip_grad_norm_(training_args.max_grad_norm)
-            optimizer.step()
-            scheduler.step()
+        finite_loss = torch.isfinite(unscaled_loss.detach()).to(torch.int32)
+        dist.all_reduce(finite_loss, op=dist.ReduceOp.MIN)
+        if finite_loss.item() == 0:
+            raise FloatingPointError(
+                f"Non-finite training loss before optimizer step {optimizer_step + 1}"
+            )
+
+        action_weight = (
+            float(data["padded_action_mask"].sum().item())
+            if data.get("padded_action_mask") is not None
+            else float(data.get("num_gen_samples", 0))
+        )
+        und_weight = (
+            float(data["packed_label_ids"].numel())
+            if data.get("packed_label_ids") is not None
+            else 0.0
+        )
+        interval_action_numerator += float(action_loss.detach().float().item()) * action_weight
+        interval_action_denominator += action_weight
+        interval_und_numerator += float(und_loss.detach().float().item()) * und_weight
+        interval_und_denominator += und_weight
+        interval_microbatches += 1
+        interval_gen_samples += int(data.get("num_gen_samples", 0))
+        interval_und_samples += int(data.get("num_und_samples", 0))
+
+        (unscaled_loss / training_args.gradient_accumulation_steps).backward()
+        microbatches_in_update += 1
+        if microbatches_in_update < training_args.gradient_accumulation_steps:
+            continue
+
+        total_norm = torch.as_tensor(
+            fsdp_model.clip_grad_norm_(training_args.max_grad_norm),
+            device=device,
+        )
+        finite_grad = torch.isfinite(total_norm.detach()).to(torch.int32)
+        dist.all_reduce(finite_grad, op=dist.ReduceOp.MIN)
+        if finite_grad.item() == 0:
             optimizer.zero_grad()
-            
-            if curr_step>0 and curr_step % training_args.logging_steps==0:
-                """Log training metrics to console and TensorBoard."""
-                torch.cuda.synchronize()
+            raise FloatingPointError(
+                f"Non-finite gradient norm before optimizer step {optimizer_step + 1}"
+            )
 
-                elapsed_time_total = time() - loop_start_time
-                avg_steps_per_sec = curr_step / elapsed_time_total if elapsed_time_total > 0 else 0
-                remaining_steps = training_args.max_steps - curr_step
-                estimated_remaining_seconds = remaining_steps / avg_steps_per_sec if avg_steps_per_sec > 0 else 0
-                eta_str = str(timedelta(seconds=int(estimated_remaining_seconds)))
-                elapsed_time_str = str(timedelta(seconds=int(elapsed_time_total)))
-                
-                avg_act_loss = torch.tensor(accum_action_loss / training_args.logging_steps, device=device)
-                dist.all_reduce(avg_act_loss, op=dist.ReduceOp.SUM)
-                avg_act_loss = avg_act_loss.item() / world_size
-                
-                avg_und_loss = torch.tensor(accum_ce_loss / training_args.logging_steps, device=device)
-                dist.all_reduce(avg_und_loss, op=dist.ReduceOp.SUM)
-                avg_und_loss = avg_und_loss.item() / world_size
-                
-                mem_cache = torch.tensor(torch.cuda.max_memory_reserved() / 1024**2, device=device)
-                dist.all_reduce(mem_cache, op=dist.ReduceOp.MAX)
+        optimizer.step()
+        scheduler.step()
+        optimizer.zero_grad()
+        microbatches_in_update = 0
+        optimizer_step += 1
 
-                message = (
-                        f"step: {curr_step:07d}/{training_args.max_steps} | "
-                        f"act_loss: {avg_act_loss:.4f} | "
-                        f"und_loss: {avg_und_loss:.4f} | "
-                        f"lr: {scheduler.get_last_lr()[0]:.2e} | "
-                        f"steps/s: {avg_steps_per_sec:.2f} | "
-                        f"ETA: {eta_str} | "
-                        f"max_mem: {mem_cache.item():.0f}MB"
-                    )
+        if optimizer_step % logging_interval == 0:
+            torch.cuda.synchronize(device)
+            elapsed_time_total = time() - loop_start_time
+            completed_this_run = optimizer_step - starting_optimizer_step
+            avg_steps_per_sec = (
+                completed_this_run / elapsed_time_total
+                if elapsed_time_total > 0 and completed_this_run > 0
+                else 0.0
+            )
+            remaining_steps = max(0, training_args.max_steps - optimizer_step)
+            estimated_remaining_seconds = (
+                remaining_steps / avg_steps_per_sec if avg_steps_per_sec > 0 else 0.0
+            )
 
-                if dist.get_rank() == 0:
-                    logger.info(message)
+            aggregates = torch.tensor(
+                [
+                    interval_action_numerator,
+                    interval_action_denominator,
+                    interval_und_numerator,
+                    interval_und_denominator,
+                    interval_microbatches,
+                    interval_gen_samples,
+                    interval_und_samples,
+                ],
+                dtype=torch.float64,
+                device=device,
+            )
+            dist.all_reduce(aggregates, op=dist.ReduceOp.SUM)
+            avg_act_loss = (
+                (aggregates[0] / aggregates[1]).item()
+                if aggregates[1].item() > 0
+                else 0.0
+            )
+            avg_und_loss = (
+                (aggregates[2] / aggregates[3]).item()
+                if aggregates[3].item() > 0
+                else 0.0
+            )
 
-                # Detailed logging every 10x
-                if curr_step % (training_args.logging_steps*10)==0 and dist.get_rank()==0:
-                    detail_msg = (
-                            f"###########| elapsed_time: {elapsed_time_str}"
-                            f"| num_und: {data['num_und_samples']*world_size}"
-                            f"| num_gen: {data['num_gen_samples']*world_size}"
-                    )
-                    logger.info(detail_msg)
+            mem_cache = torch.tensor(
+                torch.cuda.max_memory_reserved(device) / 1024**2, device=device
+            )
+            dist.all_reduce(mem_cache, op=dist.ReduceOp.MAX)
+            max_grad_norm = total_norm.detach().float().clone()
+            dist.all_reduce(max_grad_norm, op=dist.ReduceOp.MAX)
 
-                if tb_writer is not None:
-                    tb_writer.add_scalar('train/loss', action_loss, curr_step)
-                    tb_writer.add_scalar('train/und_loss', und_loss, curr_step)
-                    tb_writer.add_scalar('train/learning_rate', scheduler.get_last_lr()[0], curr_step)
-                    tb_writer.add_scalar('train/grad_norm', total_norm, curr_step)
-
-                    # MPG metrics logging
-                    try:
-                        # Access the underlying model through FSDP wrapper
-                        unwrapped_model = fsdp_model.module if hasattr(fsdp_model, 'module') else fsdp_model
-                        if hasattr(unwrapped_model, 'use_mpg') and unwrapped_model.use_mpg:
-                            if hasattr(unwrapped_model, 'last_mpg_gate') and unwrapped_model.last_mpg_gate is not None:
-                                tb_writer.add_scalar('train/mpg_gate', unwrapped_model.last_mpg_gate, curr_step)
-                            if hasattr(unwrapped_model, 'last_mpg_transport_cost') and unwrapped_model.last_mpg_transport_cost is not None:
-                                tb_writer.add_scalar('train/mpg_transport_cost', unwrapped_model.last_mpg_transport_cost, curr_step)
-                    except Exception as e:
-                        # Silently ignore if we can't access MPG metrics (e.g., FSDP sharding)
-                        pass
-
-                # Clear accumulators after logging
-                accum_action_loss = 0.
-                accum_ce_loss = 0.
-                
-            if curr_step > training_args.save_steps_start and curr_step % training_args.save_steps == 0:
-                # Get dataset name for metadata copying
-                dataset_name = list(dataset_meta.keys())[0] if dataset_meta else None
-                FSDPCheckpoint.fsdp_save_ckpt(
-                    ckpt_dir=training_args.output_dir,
-                    train_steps=curr_step,
-                    model=fsdp_model,
-                    tokenizer=tokenizer,
-                    optimizer=None if training_args.save_model_only else optimizer,
-                    scheduler=None if training_args.save_model_only else scheduler,
-                    fsdp_config=fsdp_config,
-                    logger=logger,
-                    dataset_name=dataset_name,
+            if dist.get_rank() == 0:
+                logger.info(
+                    f"step: {optimizer_step:07d}/{training_args.max_steps} | "
+                    f"act_loss: {avg_act_loss:.4f} | "
+                    f"und_loss: {avg_und_loss:.4f} | "
+                    f"grad_norm: {max_grad_norm.item():.3f} | "
+                    f"lr: {scheduler.get_last_lr()[0]:.2e} | "
+                    f"steps/s: {avg_steps_per_sec:.3f} | "
+                    f"ETA: {timedelta(seconds=int(estimated_remaining_seconds))} | "
+                    f"max_mem: {mem_cache.item():.0f}MB"
                 )
 
-                gc.collect()
-                torch.cuda.empty_cache()
-                torch.cuda.synchronize()
-        
-        if curr_step > training_args.max_steps:
-            logger.info(f"Reached total_steps={training_args.max_steps}, stopping training.")
-            break
-    
-    if training_args.save_last and curr_step > 0:  
+                if optimizer_step % (logging_interval * 10) == 0:
+                    logger.info(
+                        f"progress detail | elapsed: "
+                        f"{timedelta(seconds=int(elapsed_time_total))} | "
+                        f"remaining updates: {remaining_steps} | "
+                        f"microbatches: {int(aggregates[4].item())} | "
+                        f"num_gen: {int(aggregates[5].item())} | "
+                        f"num_und: {int(aggregates[6].item())}"
+                    )
+
+                if tb_writer is not None:
+                    tb_writer.add_scalar("train/loss", avg_act_loss + avg_und_loss, optimizer_step)
+                    tb_writer.add_scalar("train/action_loss", avg_act_loss, optimizer_step)
+                    tb_writer.add_scalar("train/und_loss", avg_und_loss, optimizer_step)
+                    tb_writer.add_scalar(
+                        "train/learning_rate", scheduler.get_last_lr()[0], optimizer_step
+                    )
+                    tb_writer.add_scalar("train/grad_norm", max_grad_norm.item(), optimizer_step)
+                    tb_writer.add_scalar("progress/steps_per_second", avg_steps_per_sec, optimizer_step)
+                    tb_writer.add_scalar(
+                        "progress/eta_seconds", estimated_remaining_seconds, optimizer_step
+                    )
+                    tb_writer.add_scalar("system/max_memory_reserved_mb", mem_cache.item(), optimizer_step)
+
+                    try:
+                        unwrapped_model = (
+                            fsdp_model.module if hasattr(fsdp_model, "module") else fsdp_model
+                        )
+                        if getattr(unwrapped_model, "use_mpg", False):
+                            if getattr(unwrapped_model, "last_mpg_gate", None) is not None:
+                                tb_writer.add_scalar(
+                                    "train/mpg_gate",
+                                    unwrapped_model.last_mpg_gate,
+                                    optimizer_step,
+                                )
+                            if getattr(unwrapped_model, "last_mpg_transport_cost", None) is not None:
+                                tb_writer.add_scalar(
+                                    "train/mpg_transport_cost",
+                                    unwrapped_model.last_mpg_transport_cost,
+                                    optimizer_step,
+                                )
+                    except (AttributeError, RuntimeError):
+                        pass
+                    tb_writer.flush()
+
+            interval_action_numerator = 0.0
+            interval_action_denominator = 0.0
+            interval_und_numerator = 0.0
+            interval_und_denominator = 0.0
+            interval_microbatches = 0
+            interval_gen_samples = 0
+            interval_und_samples = 0
+
+        validation_metrics = None
+        validation_improved = False
+        if (
+            validation_enabled
+            and optimizer_step % training_args.validation_interval == 0
+        ):
+            validation_metrics = run_validation(
+                fsdp_model=fsdp_model,
+                validation_dataset=validation_dataset,
+                validation_loader=validation_loader,
+                validation_batches=training_args.validation_batches,
+                validation_seed=data_args.validation_seed,
+                optimizer_step=optimizer_step,
+                device=device,
+                output_dir=training_args.output_dir,
+                logger=logger,
+                tb_writer=tb_writer,
+            )
+            last_validation_step = optimizer_step
+            if validation_metrics["loss"] < best_validation_loss:
+                best_validation_loss = validation_metrics["loss"]
+                validation_improved = True
+                if dist.get_rank() == 0:
+                    logger.info(
+                        f"New best offline validation loss: {best_validation_loss:.6f} "
+                        f"at step {optimizer_step}."
+                    )
+
+        periodic_checkpoint = (
+            optimizer_step > training_args.save_steps_start
+            and optimizer_step % save_interval == 0
+        )
+        best_checkpoint = (
+            validation_improved and training_args.save_best_validation
+        )
+        if periodic_checkpoint or best_checkpoint:
+            save_training_checkpoint(optimizer_step)
+            if best_checkpoint:
+                write_best_validation_record(
+                    training_args.output_dir, optimizer_step, validation_metrics
+                )
+                if dist.get_rank() == 0:
+                    logger.info(
+                        f"Best-validation checkpoint is now "
+                        f"{training_args.output_dir}/{optimizer_step:07d}"
+                    )
+
+    logger.info(
+        f"Reached max_steps={training_args.max_steps} after exactly "
+        f"{optimizer_step - starting_optimizer_step} optimizer updates in this run."
+    )
+
+    # Always measure the final trained state if it was not evaluated on the interval.
+    if validation_enabled and last_validation_step != optimizer_step:
+        validation_metrics = run_validation(
+            fsdp_model=fsdp_model,
+            validation_dataset=validation_dataset,
+            validation_loader=validation_loader,
+            validation_batches=training_args.validation_batches,
+            validation_seed=data_args.validation_seed,
+            optimizer_step=optimizer_step,
+            device=device,
+            output_dir=training_args.output_dir,
+            logger=logger,
+            tb_writer=tb_writer,
+        )
+        if validation_metrics["loss"] < best_validation_loss:
+            best_validation_loss = validation_metrics["loss"]
+            if training_args.save_best_validation and optimizer_step > 0:
+                save_training_checkpoint(optimizer_step)
+                write_best_validation_record(
+                    training_args.output_dir, optimizer_step, validation_metrics
+                )
+                if dist.get_rank() == 0:
+                    logger.info(
+                        f"Final state is the new best offline checkpoint: "
+                        f"{training_args.output_dir}/{optimizer_step:07d} "
+                        f"(validation loss {best_validation_loss:.6f})."
+                    )
+
+    if training_args.save_last and optimizer_step > 0:
 
         with FSDP.state_dict_type(
             fsdp_model,
@@ -1230,8 +1787,6 @@ def main():
             )
             
             logger.info(f"✓ Model saved to {training_args.output_dir}")
-            if tb_writer is not None:
-                tb_writer.close()
             tokenizer.save_pretrained(training_args.output_dir)
         
         gc.collect()
@@ -1239,8 +1794,12 @@ def main():
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
         
-        logger.info(f"Final checkpoint saved at step {curr_step}")
-          
+        logger.info(f"Final checkpoint saved at optimizer step {optimizer_step}")
+
+    if tb_writer is not None:
+        tb_writer.flush()
+        tb_writer.close()
+
     logger.info("Done!")
     dist.destroy_process_group()
 

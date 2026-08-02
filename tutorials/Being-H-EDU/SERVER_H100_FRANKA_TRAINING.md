@@ -12,7 +12,7 @@
 На сервере:
 
 ```bash
-cd /mnt/afs/L202500361/platon/tutorials/Being-H-EDU
+cd /mnt/afs/L202500361/platon/Beingh-shared-local/vla-being-h05/tutorials/Being-H-EDU
 source /mnt/afs/L202500361/platon/.venv-beingh/bin/activate
 export PYTHONPATH="$PWD"
 ```
@@ -30,8 +30,8 @@ test -f configs/posttrain/franka/franka_example.yaml && echo "OK: config"
 В первой строке укажите фактический путь к вашему v2.1 датасету:
 
 ```bash
-export FRANKA_SOURCE=/mnt/afs/L202500361/platon/my_datasets/data1_v21
-export FRANKA_DATASET=/mnt/afs/L202500361/platon/my_datasets/data1_v21_beingh
+export FRANKA_SOURCE=/mnt/afs/L202500361/platon/my_datasets/data2_v21
+export FRANKA_DATASET=/mnt/afs/L202500361/platon/my_datasets/data2_v21_beingh
 ```
 
 Проверить источник:
@@ -79,7 +79,8 @@ print("marker:", (root / "meta/beingh_franka_conversion.json").is_file())
 PY
 ```
 
-Ожидается: `v2.1`, 43 эпизода, 39640 кадров, state 8, action 7 и
+Для текущего data2 ожидается: `v2.1`, 44 эпизода, 31836 кадров, state 8,
+action 7 и
 `marker: True`.
 
 ## 3. Создать локальный YAML с путём к датасету
@@ -91,6 +92,17 @@ sed "s|/path/to/franka/data1_v21_beingh|$FRANKA_DATASET|" \
 
 grep -A2 dataset_path_overrides configs/posttrain/franka/franka_local.yaml
 ```
+
+До загрузки модели можно отдельно проверить точный split:
+
+```bash
+python -u examples/franka/check_episode_split.py \
+  --dataset "$FRANKA_DATASET" \
+  --validation-fraction 0.1 \
+  --validation-seed 42
+```
+
+Для data2 должны получиться 39 train и 5 validation эпизодов, `overlap: []`.
 
 ## 4. Указать модели и проверить зависимости
 
@@ -133,6 +145,10 @@ nohup bash examples/franka/train_franka_beingh.sh \
   --save-start 999999 \
   --save-steps 999999 \
   --save-last False \
+  --validation-fraction 0.1 \
+  --validation-interval 2 \
+  --validation-batches 2 \
+  --save-best-validation False \
   --run-name "$RUN_NAME" \
   --output-root "$OUTPUT_ROOT" \
   --master-port 29527 \
@@ -167,8 +183,9 @@ ps -fp "$(cat "$FRANKA_LOG_ROOT/$RUN_NAME.pid")"
 nvidia-smi
 ```
 
-Smoke test успешен, если процесс сам завершился, а в конце лога есть второй
-training step с loss и нет `Traceback`, `CUDA out of memory` или `NCCL error`:
+Smoke test успешен, если процесс сам завершился, в логе есть ровно шаги `1/2`
+и `2/2`, строки `validation`, а также нет `Traceback`, `CUDA out of memory` или
+`NCCL error`:
 
 ```bash
 tail -n 100 "$OUTPUT_ROOT/$RUN_NAME/training.log"
@@ -176,8 +193,9 @@ tail -n 100 "$OUTPUT_ROOT/$RUN_NAME/training.log"
 
 ## 6. Запустить полноценное дообучение в фоне
 
-Начальный безопасный режим для 43 эпизодов: 2000 optimizer steps, learning rate
-`2e-5`, checkpoint каждые 250 шагов и финальный checkpoint.
+Начальный режим для 44 эпизодов: 10% (5 целых эпизодов) в validation, 39 в
+train, 2000 optimizer steps, learning rate `2e-5`, validation и checkpoint
+каждые 250 шагов, плюс финальный checkpoint.
 
 ```bash
 export RUN_NAME="franka_finetune_$(date +%Y%m%d_%H%M%S)"
@@ -195,6 +213,12 @@ nohup bash examples/franka/train_franka_beingh.sh \
   --save-steps 250 \
   --save-start 0 \
   --save-last True \
+  --validation-fraction 0.1 \
+  --validation-seed 42 \
+  --validation-interval 250 \
+  --validation-batches 20 \
+  --validation-at-start True \
+  --save-best-validation True \
   --run-name "$RUN_NAME" \
   --output-root "$OUTPUT_ROOT" \
   --master-port 29537 \
@@ -205,14 +229,77 @@ echo "run: $RUN_NAME"
 echo "log: $OUTPUT_ROOT/$RUN_NAME/training.log"
 ```
 
-TensorBoard пишет данные в `logs/tensorboard`. При необходимости:
+Точный split сразу после инициализации будет записан сюда:
 
 ```bash
-tensorboard --logdir /mnt/afs/L202500361/platon/tutorials/Being-H-EDU/logs/tensorboard \
+cat "$OUTPUT_ROOT/$RUN_NAME/experiment_cfg/episode_split.json"
+```
+
+В файле должно быть `39` train episode, `5` validation episode и ни одного
+совпадающего номера. Код также проверяет это сам и останавливает запуск при
+пересечении.
+
+## 7. Следить за обучением, валидацией и ETA
+
+Основные строки в реальном времени:
+
+```bash
+tail -f "$OUTPUT_ROOT/$RUN_NAME/training.log"
+```
+
+Краткая выборка только полезных метрик:
+
+```bash
+grep -E 'step:|validation \||New best|Best-validation|Reached max_steps|Traceback|CUDA out of memory|NCCL' \
+  "$OUTPUT_ROOT/$RUN_NAME/training.log"
+```
+
+В строке `step` выводятся усреднённые `act_loss`, `grad_norm`, learning rate,
+`steps/s`, оставшееся время `ETA` и пиковая GPU-память. ETA считается по
+реальным завершённым optimizer updates и уже прошедшим паузам на validation и
+checkpoint; после первого validation-цикла оценка становится точнее.
+
+Строка `validation` использует один и тот же фиксированный набор эпизодов,
+батчей, flow-matching noise и timestep при каждом измерении. Поэтому значения
+между шагами сопоставимы. Вся история также сохраняется построчно в
+`validation_history.jsonl`. Лучший offline checkpoint указан в:
+
+```bash
+cat "$OUTPUT_ROOT/$RUN_NAME/best_validation.json"
+```
+
+Это лучший checkpoint по held-out flow-matching loss, а не доказательство
+успешного выполнения задачи роботом. Итоговую модель нужно сравнить с ним через
+безопасные rollouts на Franka.
+
+TensorBoard пишет `train/*`, `validation/*`, `progress/*` и `system/*` в
+`logs/tensorboard`. При необходимости:
+
+```bash
+tensorboard --logdir /mnt/afs/L202500361/platon/Beingh-shared-local/vla-being-h05/tutorials/Being-H-EDU/logs/tensorboard \
   --host 0.0.0.0 --port 6006
 ```
 
-## 7. Остановить конкретный запуск
+### Зачем здесь validation, если его нет в официальном Being-H trainer
+
+Offline validation не является обязательной частью алгоритма VLA. В
+foundation-model репозиториях обучение часто идёт как step-based streaming по
+смеси датасетов, а главным критерием остаётся success rate в симуляции или на
+роботе. Такой подход виден в fine-tune коде
+[OpenVLA](https://github.com/openvla/openvla/blob/main/vla-scripts/finetune.py)
+и в инструкции по rollout evaluation
+[OpenPI](https://github.com/Physical-Intelligence/openpi/blob/main/README.md).
+
+Но для маленького однозадачного набора из 44 демонстраций held-out эпизоды
+полезны как ранняя диагностика утечки данных, расходимости и переобучения.
+Официальный [ACT](https://github.com/tonyzhaozh/act/blob/main/imitate_episodes.py)
+выбирает `policy_best.ckpt` по validation loss, а
+[Diffusion Policy](https://github.com/real-stanford/diffusion_policy/blob/main/diffusion_policy/workspace/train_diffusion_unet_hybrid_workspace.py)
+считает и validation loss, и rollout-метрики. Поэтому здесь реализованы оба
+уровня ответственности: offline validation для контроля обучения и отдельная
+обязательная rollout-проверка для оценки реального качества политики.
+
+## 8. Остановить конкретный запуск
 
 Сначала мягко остановить launcher и его непосредственные дочерние процессы:
 
@@ -238,3 +325,28 @@ kill -TERM "$TRAIN_PID" 2>/dev/null || true
 Action horizon равен `16 / 15 ≈ 1.07` секунды. На физическом роботе выход нельзя
 передавать прямо в torque interface: его нужно преобразовать из относительной
 pose в world target и отдать безопасному Cartesian/IK-контроллеру.
+
+## Аудит data1/data2 по исходным MCAP
+
+Если есть подозрение, что наборы перепутаны, сравните SHA-256 из
+`episode_mapping.json` с реальными исходными MCAP. Имена каталогов при этом не
+используются как доказательство.
+
+```bash
+python -u examples/franka/audit_franka_datasets.py \
+  --source data1=/полный/путь/до/исходного_data1 \
+  --source data2=/полный/путь/до/исходного_data2 \
+  --converted data1_v21=/полный/путь/до/data1_v21 \
+  --converted data1_beingh=/полный/путь/до/data1_v21_beingh \
+  --converted data2_v21=/полный/путь/до/data2_v21 \
+  --hash-workers 4 \
+  --json-output /mnt/afs/L202500361/platon/logs/franka/dataset_audit.json
+```
+
+В конце для каждого сконвертированного набора будет одна из строк:
+
+- `MATCH`: все эпизоды относятся к одному указанному source;
+- `MIXED`: внутри датасета присутствуют эпизоды из разных source;
+- `AMBIGUOUS`: одинаковые MCAP присутствуют в нескольких source;
+- `INCOMPLETE`: часть MCAP не найдена;
+- `NO_MAPPING`: отсутствует `episode_mapping.json`.
