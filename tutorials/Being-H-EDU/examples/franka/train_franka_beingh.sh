@@ -7,7 +7,9 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 export PYTHONPATH="${PROJECT_ROOT}:${PYTHONPATH:-}"
 export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-0}"
 export NO_ALBUMENTATIONS_UPDATE=1
-export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+# Do not force expandable_segments: some managed CUDA runtimes do not support it.
+# A user-provided PYTORCH_CUDA_ALLOC_CONF is still inherited unchanged.
 
 PRETRAIN_MODEL="${PRETRAIN_MODEL:-/path/to/InternVL3_5-2B}"
 EXPERT_MODEL="${EXPERT_MODEL:-/path/to/Qwen3-0.6B}"

@@ -497,7 +497,10 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
                     info_data = json.load(f)
                 if 'total_frames' in info_data and info_data['total_frames'] > 0:
                     weight = info_data['total_frames']
-                    self.logger.info(f"Using weight {weight/1_000_000:.1f}K for {sub_dataset_name} based on 'total_frames'.")
+                    self.logger.info(
+                        f"Using weight {weight/1_000:.1f}K for {sub_dataset_name} "
+                        "based on 'total_frames'."
+                    )
                 else:
                     self.logger.info(f"Warning: 'total_frames' not found or is zero in {info_path}. Using default weight 1.")
             weights.append(weight)

@@ -1475,6 +1475,16 @@ def main():
         else float("inf")
     )
 
+    # Start multiprocessing workers and fetch one CPU batch before validation.
+    # The validation loader decodes video in the main process (num_workers=0).
+    # Forking training workers after PyAV/FFmpeg has been initialized there can
+    # segfault, so the order here is intentional.
+    train_iterator = None
+    pending_train_batch = None
+    if optimizer_step < training_args.max_steps:
+        train_iterator = iter(train_loader)
+        pending_train_batch = next(train_iterator)
+
     if validation_enabled and training_args.validation_at_start:
         baseline_metrics = run_validation(
             fsdp_model=fsdp_model,
@@ -1517,9 +1527,12 @@ def main():
         torch.cuda.empty_cache()
         torch.cuda.synchronize(device)
 
-    for data in train_loader:
-        if optimizer_step >= training_args.max_steps:
-            break
+    while optimizer_step < training_args.max_steps:
+        if pending_train_batch is not None:
+            data = pending_train_batch
+            pending_train_batch = None
+        else:
+            data = next(train_iterator)
 
         data = data.cuda(device).to_dict()
 

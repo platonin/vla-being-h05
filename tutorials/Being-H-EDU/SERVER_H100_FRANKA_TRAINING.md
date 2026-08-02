@@ -191,6 +191,13 @@ Smoke test успешен, если процесс сам завершился, 
 tail -n 100 "$OUTPUT_ROOT/$RUN_NAME/training.log"
 ```
 
+Если окружение всё же сообщает `DataLoader worker ... Segmentation fault`,
+перезапустите smoke test с `--workers 0`. Это отключает multiprocessing только
+для загрузки train-данных и помогает отделить проблему PyAV/FFmpeg worker от
+ошибки модели или датасета. В актуальном trainer train-workers запускаются до
+первого main-process validation decode, чтобы не делать fork после
+инициализации PyAV.
+
 ## 6. Запустить полноценное дообучение в фоне
 
 Начальный режим для 44 эпизодов: 10% (5 целых эпизодов) в validation, 39 в
