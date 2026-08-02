@@ -1122,7 +1122,13 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
                     
 
                 embodiment_tag = self.data_configs[sub_dataset_name].embodiment_tag
-                tag_string = embodiment_tag
+                # DataConfig stores an EmbodimentTag enum, while the lookup table
+                # is keyed by its serialized string value.
+                tag_string = (
+                    embodiment_tag.value
+                    if isinstance(embodiment_tag, EmbodimentTag)
+                    else str(embodiment_tag)
+                )
                 default_id = EMBODIMENT_TAG_MAPPING[EmbodimentTag.NEW_EMBODIMENT.value]
                 embodiment_id = EMBODIMENT_TAG_MAPPING.get(tag_string, default_id)
 
@@ -1220,6 +1226,4 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
                 packet['num_tokens'] += 1
                 #breakpoint()
                 yield packet
-
-
 

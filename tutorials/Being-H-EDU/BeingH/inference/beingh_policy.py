@@ -23,6 +23,7 @@ from BeingH.model.beingvla import BeingH, BeingHConfig
 from BeingH.model.layers import InternVLConnector
 from BeingH.model.llm.qwen2 import Qwen2Tokenizer
 from BeingH.model.vit_model.internvit_navit import InternVisionConfig, InternVisionModel
+from BeingH.utils.constants import EMBODIMENT_TAG_MAPPING
 from BeingH.utils.schema import DatasetMetadata, EmbodimentTag
  
 # Register custom config
@@ -196,6 +197,10 @@ class BeingHPolicy(BasePolicy):
         self.enable_rtc = enable_rtc
 
         self.embodiment_tag = EmbodimentTag(embodiment_tag)
+        self.embodiment_id = EMBODIMENT_TAG_MAPPING.get(
+            self.embodiment_tag.value,
+            EMBODIMENT_TAG_MAPPING[EmbodimentTag.NEW_EMBODIMENT.value],
+        )
 
         # ===========================
         # Set data config
@@ -828,7 +833,7 @@ class BeingHPolicy(BasePolicy):
             "packed_action_indexes": torch.tensor(packed_action_indexes, dtype=torch.long),
             "padded_state": state_tensor.to(dtype=torch.bfloat16),
             "packed_state_indexes": torch.tensor(packed_state_indexes, dtype=torch.long),
-            "embodiment_ids": torch.tensor([31], dtype=torch.long),
+            "embodiment_ids": torch.tensor([self.embodiment_id], dtype=torch.long),
         }
 
     def _check_is_batched(self, obs: Dict[str, Any]) -> bool:

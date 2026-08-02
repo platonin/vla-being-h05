@@ -132,12 +132,15 @@ MULTI_DB_INSTRUCT_TEMPLATE = (
 
 class EmbodimentTag(Enum):
     """Enumeration of supported robot embodiments."""
+    LIBERO_FRANKA = "libero_franka_gripper"
     SO101 = "so101"
     NEW_EMBODIMENT = "new_embodiment"
 
 
 # Embodiment to projector index mapping for Action Expert Module
 EMBODIMENT_TAG_MAPPING = {
+    # Reuse the pretrained Franka/parallel-gripper projector.
+    EmbodimentTag.LIBERO_FRANKA.value: 0,
     EmbodimentTag.SO101.value: 31,
     EmbodimentTag.NEW_EMBODIMENT.value: 31,
 }

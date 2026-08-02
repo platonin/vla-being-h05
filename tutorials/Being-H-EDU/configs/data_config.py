@@ -171,6 +171,129 @@ class SO101DataConfig(BaseDataConfig):
         return ComposedModalityTransform(transforms=transforms)
 
 
+class FrankaDataConfig(BaseDataConfig):
+    """Franka Cartesian control in Being-H's pretrained unified slots.
+
+    The prepared LeRobot v2.1 dataset contains:
+      observation.state: absolute xyz + absolute axis-angle + two finger positions
+      action:            absolute next xyz + absolute next axis-angle + gripper
+
+    Training must pass ``--is_relative True``. The dataset loader then expresses
+    every future Cartesian target in the current end-effector frame before the
+    values are placed in the unified action tensor.
+    """
+
+    VIDEO_KEYS = ["video.front_view", "video.wrist_view"]
+    VIDEO_SOURCE_COLUMNS = {
+        "video.front_view": "observation.images.agentview",
+        "video.wrist_view": "observation.images.eye_in_hand",
+    }
+
+    STATE_KEYS = [
+        "state.eef_position",
+        "state.eef_rotation",
+        "state.libero_gripper_position",
+    ]
+    ACTION_KEYS = [
+        "action.eef_position",
+        "action.eef_rotation",
+        "action.gripper_position",
+    ]
+    LANGUAGE_KEYS = ["language.instruction"]
+
+    # These are the same slots used for LIBERO Franka during Being-H pretraining.
+    UNIFIED_MAPPING = {
+        "state.eef_position": (0, 3),
+        "state.eef_rotation": (3, 6),
+        "state.libero_gripper_position": (44, 46),
+        "action.eef_position": (0, 3),
+        "action.eef_rotation": (3, 6),
+        "action.gripper_position": (18, 19),
+    }
+
+    # Match the original LIBERO Franka post-training config: Cartesian values
+    # and gripper positions remain in their physical units.
+    state_normalization_modes = {}
+    action_normalization_modes = {}
+
+    def get_feature_meta(self):
+        return {
+            "state.eef_position": ("3-d absolute eef position (xyz, metres)", 3),
+            "state.eef_rotation": ("3-d absolute eef rotation (axis-angle)", 3),
+            "state.libero_gripper_position": ("2-d Franka finger positions", 2),
+            "action.eef_position": ("3-d relative eef target position", 3),
+            "action.eef_rotation": ("3-d relative eef target rotation (axis-angle)", 3),
+            "action.gripper_position": ("1-d absolute gripper position", 1),
+        }
+
+    def define_modalities(self) -> Dict[str, ModalityDef]:
+        modalities = {
+            "language.instruction": ModalityDef(
+                source_column="task_index",
+                start=0,
+                end=0,
+            ),
+            "state.eef_position": ModalityDef(
+                source_column="observation.state",
+                start=0,
+                end=3,
+                absolute=True,
+            ),
+            "state.eef_rotation": ModalityDef(
+                source_column="observation.state",
+                start=3,
+                end=6,
+                absolute=True,
+                rotation_type=RotationType.AXIS_ANGLE,
+            ),
+            "state.libero_gripper_position": ModalityDef(
+                source_column="observation.state",
+                start=6,
+                end=8,
+                absolute=True,
+            ),
+            # The Parquet column stores absolute future poses. They are marked
+            # absolute so end-of-episode padding repeats the final target. The
+            # --is_relative loader pass converts the sampled chunk afterwards.
+            "action.eef_position": ModalityDef(
+                source_column="action",
+                start=0,
+                end=3,
+                absolute=True,
+            ),
+            "action.eef_rotation": ModalityDef(
+                source_column="action",
+                start=3,
+                end=6,
+                absolute=True,
+                rotation_type=RotationType.AXIS_ANGLE,
+            ),
+            "action.gripper_position": ModalityDef(
+                source_column="action",
+                start=6,
+                end=7,
+                absolute=True,
+            ),
+        }
+        return self.add_video_modality(modalities)
+
+    def get_transforms(self) -> ModalityTransform:
+        transforms = [
+            StateActionToTensor(apply_to=self.STATE_KEYS),
+            StateActionTransform(
+                apply_to=self.STATE_KEYS,
+                normalization_modes=self.state_normalization_modes,
+            ),
+            StateActionToTensor(apply_to=self.ACTION_KEYS),
+            StateActionTransform(
+                apply_to=self.ACTION_KEYS,
+                normalization_modes=self.action_normalization_modes,
+            ),
+        ]
+        return ComposedModalityTransform(transforms=transforms)
+
+
 DATA_CONFIG_MAP = {
     "so101": SO101DataConfig,
+    "franka": FrankaDataConfig,
 }

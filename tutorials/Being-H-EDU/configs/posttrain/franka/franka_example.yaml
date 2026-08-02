@@ -1,0 +1,36 @@
+franka_posttrain:
+  dataset_names:
+  - franka.custom
+
+  # Replace this in franka_local.yaml or pass a generated local config.
+  dataset_path_overrides:
+    franka.custom: /path/to/franka/data1_v21_beingh
+
+  data_config_names:
+  - "franka"
+
+  # Projector id 0: the Franka + parallel-gripper embodiment used in pretraining.
+  embodiment_tags:
+  - "libero_franka_gripper"
+
+  sampling_strategy: "step"
+  video_backend: "torchvision_av"
+
+  vit_transform_args:
+    type: "beingh"
+    normalize_type: "imagenet"
+    use_color_jitter: true
+
+  frame_step_size:
+  - 1
+
+  num_used_episodes_per_task:
+  - -1
+
+  num_used_episodes_per_dataset:
+  - -1
+
+  num_used_frames_per_dataset:
+  - -1
+
+  weight: 1
