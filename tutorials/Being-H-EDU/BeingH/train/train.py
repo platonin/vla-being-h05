@@ -253,6 +253,20 @@ class DataTrainingArguments:
         default=False,
         metadata={'help': 'Use abstract action or not'},
     )
+    action_step_size: int = field(
+        default=1,
+        metadata={
+            "help": "Frame interval between consecutive action targets. "
+            "For example, 2 samples targets at +2, +4, ..., frames."
+        },
+    )
+    frame_step_size_override: Optional[int] = field(
+        default=None,
+        metadata={
+            "help": "Override frame_step_size for every dataset in the YAML. "
+            "This controls which frames may serve as sample anchors."
+        },
+    )
     override_stats_path: Optional[str] = field(
         default=None,
         metadata={"help": "Path to a pre-computed, structured statistics JSON file to override automatic calculation."}
@@ -858,7 +872,7 @@ def save_dataset_metadata(train_dataset, training_args, dataset_meta, logger):
 
 
 def save_episode_split_manifest(
-    train_dataset, validation_dataset, data_args, training_args, logger
+    train_dataset, validation_dataset, data_args, model_args, training_args, logger
 ):
     """Validate and persist the exact episode-level split used by the run."""
 
@@ -878,6 +892,15 @@ def save_episode_split_manifest(
         "validation_enabled": validation_dataset is not None,
         "validation_fraction": data_args.validation_fraction,
         "validation_seed": data_args.validation_seed,
+        "temporal_sampling": {
+            "action_chunk_length": model_args.action_chunk_length,
+            "action_step_size": data_args.action_step_size,
+            "action_target_frame_offsets": [
+                (step + 1) * data_args.action_step_size
+                for step in range(model_args.action_chunk_length)
+            ],
+            "frame_step_size_override": data_args.frame_step_size_override,
+        },
         "datasets": {},
     }
 
@@ -1202,6 +1225,7 @@ def main():
         # action
         gen_action_type=model_args.gen_action_type,
         action_chunk_length=model_args.action_chunk_length,  # CRITICAL: Must match data loader!
+        action_step_size=data_args.action_step_size,
         layer_select_for_action=model_args.layer_select_for_action,
         action_token_num=model_args.action_token_num,
         num_inference_timesteps=model_args.num_inference_timesteps,
@@ -1268,6 +1292,30 @@ def main():
     # Load dataset configuration
     with open(data_args.dataset_config_file, "r") as stream:
         dataset_meta = yaml.safe_load(stream)
+
+    if data_args.action_step_size < 1:
+        raise ValueError(
+            f"action_step_size must be positive, got {data_args.action_step_size}"
+        )
+    if data_args.frame_step_size_override is not None:
+        if data_args.frame_step_size_override < 1:
+            raise ValueError(
+                "frame_step_size_override must be positive, got "
+                f"{data_args.frame_step_size_override}"
+            )
+        for group_name, group_config in dataset_meta.items():
+            dataset_count = len(group_config.get("dataset_names", []))
+            if dataset_count < 1:
+                raise ValueError(
+                    f"Dataset group {group_name!r} has no dataset_names"
+                )
+            group_config["frame_step_size"] = [
+                data_args.frame_step_size_override
+            ] * dataset_count
+        logger.info(
+            "Overrode anchor frame_step_size for all dataset groups: "
+            f"{data_args.frame_step_size_override}"
+        )
     
     # Create robot dataset config
     robot_dataset_config = RobotDatasetConfig(
@@ -1275,6 +1323,7 @@ def main():
         use_fixed_view=model_args.use_fixed_view,
         gen_action_type=model_args.gen_action_type,
         action_chunk_length=model_args.action_chunk_length,
+        action_step_size=data_args.action_step_size,
         is_relative=data_args.is_relative,
         is_abstract_action=data_args.is_abstract_action,
         prompt_template=data_args.prompt_template,
@@ -1353,6 +1402,7 @@ def main():
         train_dataset,
         validation_dataset,
         data_args,
+        model_args,
         training_args,
         logger,
     )

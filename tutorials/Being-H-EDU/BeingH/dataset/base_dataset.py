@@ -33,6 +33,9 @@ class RobotDatasetConfig:
     action_chunk_length: int = 16
     """Number of actions per chunk"""
 
+    action_step_size: int = 1
+    """Frame interval between consecutive action targets in a chunk"""
+
     history_num: int = 1
     """Number of history observations"""
 

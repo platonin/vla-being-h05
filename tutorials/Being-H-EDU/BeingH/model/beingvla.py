@@ -72,6 +72,7 @@ class BeingHConfig(PretrainedConfig):
             downsample_ratio=0.5,
             template=None,
             action_chunk_length = 16,
+            action_step_size = 1,
             loss_func = "l1",
             gen_action_type = "action_token", # action_token, prop_hidden, last_hidden
             layer_select_for_action = -1,
@@ -107,6 +108,7 @@ class BeingHConfig(PretrainedConfig):
         self.downsample_ratio = downsample_ratio
 
         self.action_chunk_length = action_chunk_length
+        self.action_step_size = action_step_size
         self.loss_func = loss_func
         self.gen_action_type = gen_action_type
 

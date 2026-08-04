@@ -27,6 +27,8 @@ WARMUP_RATIO="${WARMUP_RATIO:-0.05}"
 NUM_WORKERS="${NUM_WORKERS:-2}"
 PREFETCH_FACTOR="${PREFETCH_FACTOR:-2}"
 ACTION_CHUNK_LENGTH="${ACTION_CHUNK_LENGTH:-16}"
+FRAME_STEP_SIZE_OVERRIDE="${FRAME_STEP_SIZE_OVERRIDE:-}"
+ACTION_STEP_SIZE="${ACTION_STEP_SIZE:-1}"
 OUTPUT_ROOT="${OUTPUT_ROOT:-${PROJECT_ROOT}/outputs}"
 LOG_DIR="${LOG_DIR:-${PROJECT_ROOT}/logs/tensorboard}"
 RUN_NAME="${RUN_NAME:-}"
@@ -38,6 +40,7 @@ VALIDATION_BATCHES="${VALIDATION_BATCHES:-20}"
 VALIDATION_AT_START="${VALIDATION_AT_START:-True}"
 SAVE_BEST_VALIDATION="${SAVE_BEST_VALIDATION:-True}"
 EXTRA_TRAIN_ARGS=()
+SAMPLING_ARGS=()
 
 usage() {
   cat <<'EOF'
@@ -59,6 +62,9 @@ Usage: bash train_franka_beingh.sh [options] [-- extra train.py args]
   --workers N              DataLoader workers (default: 2)
   --prefetch-factor N      Prefetched batches per worker (default: 2)
   --action-chunk-length N  Predicted action horizon (default: 16)
+  --temporal-stride N      Use every Nth anchor and future action target
+  --frame-step-size N      Use every Nth frame as a sample anchor only
+  --action-step-size N     Frame interval between action targets (default: 1)
   --dataset-config PATH    Franka dataset YAML
   --pretrain-model PATH    InternVL3.5 checkpoint
   --expert-model PATH      Qwen3 expert checkpoint
@@ -107,6 +113,14 @@ while [[ $# -gt 0 ]]; do
     --workers|--num-workers) need_value "$@"; NUM_WORKERS="$2"; shift 2 ;;
     --prefetch-factor) need_value "$@"; PREFETCH_FACTOR="$2"; shift 2 ;;
     --action-chunk-length) need_value "$@"; ACTION_CHUNK_LENGTH="$2"; shift 2 ;;
+    --temporal-stride)
+      need_value "$@"
+      FRAME_STEP_SIZE_OVERRIDE="$2"
+      ACTION_STEP_SIZE="$2"
+      shift 2
+      ;;
+    --frame-step-size) need_value "$@"; FRAME_STEP_SIZE_OVERRIDE="$2"; shift 2 ;;
+    --action-step-size) need_value "$@"; ACTION_STEP_SIZE="$2"; shift 2 ;;
     --dataset-config|--dataset-config-file) need_value "$@"; DATASET_CONFIG_FILE="$2"; shift 2 ;;
     --pretrain-model) need_value "$@"; PRETRAIN_MODEL="$2"; shift 2 ;;
     --expert-model) need_value "$@"; EXPERT_MODEL="$2"; shift 2 ;;
@@ -119,6 +133,19 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+if ! [[ "${ACTION_STEP_SIZE}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "--action-step-size must be a positive integer: ${ACTION_STEP_SIZE}" >&2
+  exit 2
+fi
+if [[ -n "${FRAME_STEP_SIZE_OVERRIDE}" ]]; then
+  if ! [[ "${FRAME_STEP_SIZE_OVERRIDE}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "--frame-step-size must be a positive integer: ${FRAME_STEP_SIZE_OVERRIDE}" >&2
+    exit 2
+  fi
+  SAMPLING_ARGS+=(--frame_step_size_override "${FRAME_STEP_SIZE_OVERRIDE}")
+fi
+SAMPLING_ARGS+=(--action_step_size "${ACTION_STEP_SIZE}")
 
 MODEL_NAME="${RUN_NAME:-franka_beingh_$(date +%Y%m%d_%H%M%S)}"
 OUTPUT_DIR="${OUTPUT_ROOT}/${MODEL_NAME}"
@@ -135,6 +162,7 @@ echo "Starting Being-H0.5 Franka training"
 echo "Output: ${OUTPUT_DIR}"
 echo "GPUs: ${NUM_GPUS} | steps: ${MAX_STEPS} | lr: ${LEARNING_RATE}"
 echo "Dataset config: ${DATASET_CONFIG_FILE}"
+echo "Temporal sampling: anchor step=${FRAME_STEP_SIZE_OVERRIDE:-from YAML} | action step=${ACTION_STEP_SIZE} | chunk=${ACTION_CHUNK_LENGTH}"
 echo "Validation: fraction=${VALIDATION_FRACTION} | seed=${VALIDATION_SEED} | every=${VALIDATION_INTERVAL} steps | batches/GPU=${VALIDATION_BATCHES}"
 echo "Cartesian action conversion: absolute dataset targets -> relative chunks"
 echo "================================================================"
@@ -155,6 +183,7 @@ python -m torch.distributed.run \
   --freeze_mllm False \
   --freeze_vit_mlp False \
   --action_chunk_length "${ACTION_CHUNK_LENGTH}" \
+  "${SAMPLING_ARGS[@]}" \
   --is_relative True \
   --max_num_tokens 8704 \
   --max_num_tokens_per_sample 8704 \

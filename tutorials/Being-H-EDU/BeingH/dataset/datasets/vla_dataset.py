@@ -167,6 +167,7 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
         unified_action_dim=200,
         history_num=1,
         action_chunk_length=16,
+        action_step_size=1,
         override_stats_path: Optional[str] = None,
         stats_level: str = 'auto',  # 'auto', 'task', or 'embodiment' for hierarchical stats
         local_rank=0, world_size=1, num_workers=8,
@@ -230,6 +231,9 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
         self.unified_action_dim = unified_action_dim
         self.history_num = history_num
         self.action_chunk_length = action_chunk_length
+        if action_step_size < 1:
+            raise ValueError(f"action_step_size must be positive, got {action_step_size}")
+        self.action_step_size = action_step_size
         self.max_view_num = max_view_num
         self.is_relative = is_relative
         self.is_abstract_action = is_abstract_action
@@ -257,7 +261,13 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
                 use_fixed_view=use_fixed_view,
                 max_view_num=max_view_num,
                 obs_indices=[0],
-                action_indices=list(range(action_chunk_length)),
+                # The source action at row t is the target state at t+1.
+                # For stride s, offsets s-1, 2s-1, ... therefore correspond
+                # exactly to targets t+s, t+2s, ... in the source trajectory.
+                action_indices=[
+                    (step + 1) * action_step_size - 1
+                    for step in range(action_chunk_length)
+                ],
             )
             self.modality_meta['def'][sub_dataset_name] = self.data_configs[sub_dataset_name].define_modalities()
             self.modality_meta['sampling_indices'][sub_dataset_name] = self.data_configs[sub_dataset_name].get_sampling_indices()
@@ -267,6 +277,15 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
             self.frame_step_size[sub_dataset_name] = frame_step_size[i] or 1
 
         self.frame_steping = not all(i==1 for i in frame_step_size)
+        if self.local_rank == 0:
+            action_offsets = self.data_configs[self.sub_dataset_names[0]].action_indices
+            target_frame_offsets = [offset + 1 for offset in action_offsets]
+            self.logger.info(
+                f"Temporal sampling: anchor frame step={self.frame_step_size}; "
+                f"action step={self.action_step_size}; "
+                f"target frame offsets={target_frame_offsets}; "
+                f"action-column offsets={action_offsets}."
+            )
         self.stats_level = stats_level  # Store for hierarchical metadata
 
         if self.validation_fraction > 0:

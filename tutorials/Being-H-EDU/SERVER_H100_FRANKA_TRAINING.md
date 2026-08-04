@@ -279,6 +279,108 @@ cat "$OUTPUT_ROOT/$RUN_NAME/best_validation.json"
 успешного выполнения задачи роботом. Итоговую модель нужно сравнить с ним через
 безопасные rollouts на Franka.
 
+## 8. Второй эксперимент: каждый второй кадр, 3000 шагов
+
+Этот режим не переписывает датасет или YAML. `--temporal-stride 2` делает сразу
+две связанные вещи:
+
+- только каждый второй кадр может стать началом training sample;
+- 16 action targets соответствуют будущим кадрам `+2, +4, ..., +32`.
+
+При 15 FPS action chunk тем самым покрывает примерно 2.13 секунды, сохраняя
+привычные для Being-H 16 action tokens.
+
+После обновления репозитория проверить наличие нового параметра:
+
+```bash
+bash examples/franka/train_franka_beingh.sh --help | grep temporal-stride
+```
+
+Сначала выполнить smoke test новой выборки:
+
+```bash
+export RUN_NAME="data2_stride2_smoke_$(date +%Y%m%d_%H%M%S)"
+
+nohup bash examples/franka/train_franka_beingh.sh \
+  --pretrain-model "$PRETRAIN_MODEL" \
+  --expert-model "$EXPERT_MODEL" \
+  --resume-from "$RESUME_PATH" \
+  --dataset-config "$DATASET_CONFIG_FILE" \
+  --gpus 2 \
+  --steps 2 \
+  --temporal-stride 2 \
+  --workers 2 \
+  --prefetch-factor 2 \
+  --save-start 999999 \
+  --save-steps 999999 \
+  --save-last False \
+  --validation-fraction 0.1 \
+  --validation-seed 42 \
+  --validation-interval 2 \
+  --validation-batches 2 \
+  --validation-at-start True \
+  --save-best-validation False \
+  --run-name "$RUN_NAME" \
+  --output-root "$OUTPUT_ROOT" \
+  --master-port 29547 \
+  -- --gradient_accumulation_steps 1 --logging_steps 1 \
+  > "$FRANKA_LOG_ROOT/$RUN_NAME.launcher.log" 2>&1 < /dev/null &
+
+echo $! | tee "$FRANKA_LOG_ROOT/$RUN_NAME.pid"
+```
+
+В launcher/training log должны присутствовать:
+
+```text
+Temporal sampling: anchor step=2 | action step=2 | chunk=16
+target frame offsets=[2, 4, ..., 32]
+```
+
+После успешного smoke test запустить полный эксперимент заново от исходного
+Being-H0.5 checkpoint:
+
+```bash
+export RUN_NAME="data2_stride2_3000_$(date +%Y%m%d_%H%M%S)"
+echo "$RUN_NAME" | tee "$FRANKA_LOG_ROOT/latest_run.txt"
+
+nohup bash examples/franka/train_franka_beingh.sh \
+  --pretrain-model "$PRETRAIN_MODEL" \
+  --expert-model "$EXPERT_MODEL" \
+  --resume-from "$RESUME_PATH" \
+  --dataset-config "$DATASET_CONFIG_FILE" \
+  --gpus 2 \
+  --steps 3000 \
+  --lr 2e-5 \
+  --temporal-stride 2 \
+  --workers 2 \
+  --prefetch-factor 2 \
+  --save-steps 250 \
+  --save-start 0 \
+  --save-last True \
+  --validation-fraction 0.1 \
+  --validation-seed 42 \
+  --validation-interval 250 \
+  --validation-batches 20 \
+  --validation-at-start True \
+  --save-best-validation True \
+  --run-name "$RUN_NAME" \
+  --output-root "$OUTPUT_ROOT" \
+  --master-port 29557 \
+  > "$FRANKA_LOG_ROOT/$RUN_NAME.launcher.log" 2>&1 < /dev/null &
+
+echo $! | tee "$FRANKA_LOG_ROOT/$RUN_NAME.pid"
+```
+
+Точные параметры выборки сохраняются вместе со split:
+
+```bash
+cat "$OUTPUT_ROOT/$RUN_NAME/experiment_cfg/episode_split.json"
+```
+
+В `temporal_sampling` ожидаются `action_chunk_length: 16`,
+`action_step_size: 2`, targets `[2, 4, ..., 32]` и
+`frame_step_size_override: 2`.
+
 TensorBoard пишет `train/*`, `validation/*`, `progress/*` и `system/*` в
 `logs/tensorboard`. При необходимости:
 
