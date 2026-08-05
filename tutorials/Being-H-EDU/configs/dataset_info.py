@@ -24,5 +24,23 @@ DATASET_INFO = {
             "embodiment_tag": "libero_franka_gripper",
             "subtask": "franka.custom",
         },
+        "franka.data4": {
+            "dataset_path": "/mnt/afs/L202500361/platon/my_datasets/data4_v21_beingh",
+            "embodiment": "FRANKA",
+            "embodiment_tag": "libero_franka_gripper",
+            "subtask": "franka.data4",
+        },
+        "franka.data3": {
+            "dataset_path": "/mnt/afs/L202500361/platon/my_datasets/data3_v21_beingh",
+            "embodiment": "FRANKA",
+            "embodiment_tag": "libero_franka_gripper",
+            "subtask": "franka.data3",
+        },
+        "franka.data1_fast": {
+            "dataset_path": "/mnt/afs/L202500361/platon/my_datasets/data1_v21_fast_beingh",
+            "embodiment": "FRANKA",
+            "embodiment_tag": "libero_franka_gripper",
+            "subtask": "franka.data1_fast",
+        },
     },
 }

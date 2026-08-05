@@ -1,0 +1,55 @@
+franka_posttrain:
+  # The loader builds one joint index from these three datasets and shuffles it
+  # globally every epoch. The datasets have equal episode counts and comparable
+  # durations, so the natural frame-proportional mixture is approximately 1:1:1.
+  dataset_names:
+  - franka.data4
+  - franka.data3
+  - franka.data1_fast
+
+  dataset_path_overrides:
+    franka.data4: /mnt/afs/L202500361/platon/my_datasets/data4_v21_beingh
+    franka.data3: /mnt/afs/L202500361/platon/my_datasets/data3_v21_beingh
+    franka.data1_fast: /mnt/afs/L202500361/platon/my_datasets/data1_v21_fast_beingh
+
+  data_config_names:
+  - "franka"
+  - "franka"
+  - "franka"
+
+  embodiment_tags:
+  - "libero_franka_gripper"
+  - "libero_franka_gripper"
+  - "libero_franka_gripper"
+
+  sampling_strategy: "step"
+  video_backend: "torchvision_av"
+
+  vit_transform_args:
+    type: "beingh"
+    normalize_type: "imagenet"
+    use_color_jitter: true
+
+  # Every frame may be an anchor. Consecutive action targets are controlled
+  # separately by action_step_size, which defaults to 1 in the launcher.
+  frame_step_size:
+  - 1
+  - 1
+  - 1
+
+  num_used_episodes_per_task:
+  - -1
+  - -1
+  - -1
+
+  num_used_episodes_per_dataset:
+  - -1
+  - -1
+  - -1
+
+  num_used_frames_per_dataset:
+  - -1
+  - -1
+  - -1
+
+  weight: 1
